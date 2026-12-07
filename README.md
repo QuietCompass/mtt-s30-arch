@@ -69,7 +69,7 @@ sudo pacman -S --needed dkms linux-headers
 # 2. 从 GitHub Releases 一键下载并安装
 sudo pacman -U \
   https://github.com/QuietCompass/mtt-s30-arch/releases/download/v3.1.0/mtgpu-s30-dkms-3.1.0-6-x86_64.pkg.tar.zst \
-  https://github.com/QuietCompass/mtt-s30-arch/releases/download/v3.1.0/mtgpu-s30-userland-3.1.0-6-x86_64.pkg.tar.zst
+  https://github.com/QuietCompass/mtt-s30-arch/releases/download/v3.1.0/mtgpu-s30-userland-3.1.0-7-x86_64.pkg.tar.zst
 ```
 
 ---
@@ -114,6 +114,10 @@ makepkg -si
    - 解决了无 `mtgpu` 内核模块时 `00_mtgpu.json` (`libEGL_mtgpu.so.0`) 在 `Xorg`/`swrast_dri.so` 下触发 `__strdup(NULL)` 段错误导致桌面瘫痪的问题：通过 C 哨兵库 `libEGL_mtgpu_guard.so` 与 `libVK_MT_guard.so` 仅在硬件和内核驱动就绪时挂载厂商栈，否则安全交由官方 Mesa (`simpledrm` + `llvmpipe` 或核显) 渲染；
    - 使用 `systemd` 动态环境/单元生成器替代静态 `/etc/environment.d/10-mtt-s30.conf`，确保回退状态下零环境变量污染；
    - 增加 `dracut` early initramfs 隔离、`modprobe` 并发安全启动看门狗、内核更新 DKMS 缺失警告钩子与桌面回退通知（可随时通过 `mtgpu-ctl status` 诊断或使用启动参数 `nomtgpu` 一键进安全桌面）。
+
+7. **KRDP / KPipeWire 硬件编码与 VA-API 色彩修复（3.1.0-7）**：
+   - 修复远程桌面（KRDP / KPipeWire）导入 MTT S30 DMA-BUF 触发 `dmabuf import failed to mmap: Function not implemented` 导致黑屏的问题：通过 `systemd` 用户单元生成器（`20-mtt-s30-unit-generator`）按需为 `app-org.kde.krdpserver.service` 与 `plasma-plasmashell.service` 注入 `libmtgpu_pipewire_guard.so`，将 `libepoxy` 落在 `Mesa Project` 上下文中的 EGL 操作重定向至 `MTT Mesa Client` 的 `EGL_PLATFORM_GBM_KHR` 显示，打通硬件 DMA-BUF 读取与 `h264_vaapi` / `DmaBufHandler` 双路径；
+   - 新增开源 VA-API 包装器 `mtgpu_drv_video.so`，将上游驱动 `BGRX` / `RGBX` 及 `DRM_FORMAT_XRGB8888` / `DRM_FORMAT_XBGR8888` 表面映射为 `BGRA` / `RGBA` 与 `ARGB8888` / `ABGR8888`（`MTGPU_VA_FIX_XRGB=0` 可关闭），避免软件/硬件传输中的色彩通道异常，并同步扩展 `mtgpu-ctl doctor` 自检覆盖。
 
 ---
 
