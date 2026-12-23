@@ -3258,7 +3258,23 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  #if defined(OS_STRUCT_DMA_BUF_OPS_HAS_MAP_ATOMIC)
  	.map_atomic    = PVRDmaBufOpsKMap,
  #endif
-@@ -4452,6 +4814,75 @@
+@@ -4239,8 +4601,13 @@
+ 	.kmap          = PVRDmaBufOpsKMap,
+ #endif
+ 	.mmap          = PVRDmaBufOpsMMap,
+-	.vmap          = PVRDmaBufOpsVMap,
+-	.vunmap        = PVRDmaBufOpsVUnmap,
++	/*
++	 * Leave the optional kernel vmap pair unset. The 3.1.0 core takes
++	 * pvKernAddr by value and discards the mapping handle. On success
++	 * the wrapper publishes a NULL iosys_map, which violates dma-buf's
++	 * cached mapping invariant. With no callback the core DMA-BUF API
++	 * reports unsupported mapping before acquiring any PMR resources.
++	 */
+ };
+ 
+ const struct dma_buf_ops *OSGetPvrDmaBufOps(void)
+@@ -4452,6 +4819,75 @@
  	dma_buf_put(psDmBuf);
  }
  
@@ -3334,7 +3350,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  int OSDmaBufExportInfoCreate(struct dma_buf_export_info **ppsDmaBufExportInfo)
  {
  	*ppsDmaBufExportInfo = OSAllocZMem(sizeof(struct dma_buf_export_info));
-@@ -4482,12 +4913,114 @@
+@@ -4482,12 +4918,114 @@
  
  struct dma_buf *OSDmaBufExport(const struct dma_buf_export_info *psExpInfo)
  {
@@ -3451,7 +3467,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  }
  
  struct dma_buf *OSDmaBufGet(int iFd)
-@@ -4523,7 +5056,7 @@
+@@ -4523,7 +5061,7 @@
  
  struct workqueue_struct *OSAllocWorkqueue(const IMG_CHAR *pszFormat, unsigned int flags, int max_active)
  {
@@ -3460,7 +3476,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  }
  
  void OSFlushWorkqueue(struct workqueue_struct *psWorkQueue)
-@@ -4691,8 +5224,12 @@
+@@ -4691,8 +5229,12 @@
  	dma_ops->signaled = mt_ops->signaled;
  	dma_ops->wait = mt_ops->wait;
  	dma_ops->release = mt_ops->release;
@@ -3473,7 +3489,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  
  	*ops = dma_ops;
  
-@@ -4805,7 +5342,11 @@
+@@ -4805,7 +5347,11 @@
  {
  	return dma_fence_array_create(num_fences, fences,
  				      dma_fence_context_alloc(1),

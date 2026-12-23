@@ -26,7 +26,7 @@ source=(
 )
 noextract=("musa_3.1.0-pc_x86.deb")
 sha256sums=('04c286ba452fe0cfbea2c47465f0c48b0659c09b896f05f363feba680dd8efda'
-            '8b8be7b8cbbffcd35e6c53e71b015c564091cea38ccec7f494d373d96ffe9556'
+            'ce6d6199f70d846525abae3824c6d303d9d470af52c227d2c77bd9e671b266a6'
             '0547f7df55232f6c4fa8999408efbd304ecf6f2bc78d06a3d7648f8f709cf0d9'
             '9a8cdb9d8f7337ff929c751466fb60c0f1195230c826310f9fdda5e091858430'
             'da086117751aa39c9cff0fefb7f4e1c5348a25ead5b2ec4a8d3a328026b3ddc4'
