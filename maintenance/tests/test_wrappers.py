@@ -23,7 +23,10 @@ def compile_run(code):
         subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-parameter', '-fsanitize=address,undefined',
                         '-g', str(c), '-o', str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+        # Preloaded desktop GL helpers would run before libasan in these C probes.
+        env = os.environ.copy()
+        env.pop('LD_PRELOAD', None)
+        subprocess.run([str(exe)], check=True, env=env)
 
 class Wrappers(unittest.TestCase):
     def test_fixed_width_copy(self):
@@ -254,12 +257,17 @@ static int mtgpu_probe(struct pci_dev *p,const struct pci_device_id *match) {
 #endif
  step=2; return probe_error;
 }
+static int mtgpu_hwmon_init(struct pci_dev *p) {
+ assert(p==&device && step==2 && !probe_error);
+ step=3;
+ return 0;
+}
 '''
         code = '#define LINUX_VERSION_CODE ' + ('0x070200' if modern else '0x060800') + '\n' + code
         code += function(source, 'mtgpu_pci_probe') + '\n'
         code += r'''
 int main(void) {
- step=0; assert(mtgpu_pci_probe(&device,&id)==0 && step==2);
+ step=0; assert(mtgpu_pci_probe(&device,&id)==0 && step==3);
  step=0; probe_error=-12; assert(mtgpu_pci_probe(&device,&id)==-12 && step==2);
  step=0; handoff_error=-16;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,13,0)
