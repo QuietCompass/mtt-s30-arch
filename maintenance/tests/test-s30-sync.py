@@ -57,9 +57,10 @@ static void kfree(void *p)
 {
     if (p) { allocations--; free(p); }
 }
+static _Thread_local unsigned locks_held;
 #define DEFINE_SPINLOCK(n) pthread_mutex_t n = PTHREAD_MUTEX_INITIALIZER
-#define spin_lock(n) assert(pthread_mutex_lock(n)==0)
-#define spin_unlock(n) assert(pthread_mutex_unlock(n)==0)
+#define spin_lock(n) do { assert(!pthread_mutex_lock(n)); locks_held++; } while (0)
+#define spin_unlock(n) do { assert(locks_held); locks_held--; assert(!pthread_mutex_unlock(n)); } while (0)
 struct hlist_node { struct hlist_node *next, **link; };
 #define DEFINE_HASHTABLE(name,n) struct hlist_node *name[1U << (n)]
 #define list_head hlist_node
@@ -112,18 +113,26 @@ struct dma_buf {
 };
 typedef struct PMR { struct dma_buf *db; int refs; } PMR;
 static void PMRRefPMR(PMR *p) { assert(p->refs > 0); p->refs++; }
-static int PMRUnrefPMR(PMR *p) { assert(p->refs > 0); return --p->refs; }
+static int PMRUnrefPMR(PMR *p) { assert(!locks_held && p->refs > 0); return --p->refs; }
 static struct dma_buf *PMRGetDmaBuf(PMR *pmr) { return pmr->db; }
 #define PhysmemGetDmaBuf(p) PMRGetDmaBuf(p)
 static void PMRSetDmaBuf(PMR *pmr, void *db) { pmr->db=db; }
 static void dma_buf_put(struct dma_buf *db)
 {
+    assert(!locks_held);
     assert(db && db->file && atomic_fetch_sub(&db->file->f_ref,1)>0);
 }
 static int releases, exports, export_err, install_error, close_on_install;
-static struct dma_buf *export_db;
+static struct dma_buf *export_db, *expected_import;
+static int final_detaches;
 static struct dma_buf *dma_buf_export(const struct dma_buf_export_info *info)
 {
+    assert(!locks_held);
+    if (expected_import) {
+        assert(info->ops==&sPVRDmaBufOps && info->priv);
+        assert(info->resv==expected_import->resv);
+        assert(file_count(expected_import->file)>=2);
+    }
     exports++;
     if (export_err) return ERR_PTR(-EIO);
     assert(export_db && export_db->file && file_count(export_db->file)==1);
@@ -151,7 +160,18 @@ static void PVRDmaBufOpsRelease(struct dma_buf *db)
 {
     assert(db && !file_count(db->file));
     assert(PMRGetDmaBuf(db->priv)!=db);
-    PMRUnrefPMR(db->priv);
+    if (expected_import) {
+        assert(PMRGetDmaBuf(db->priv)==expected_import);
+        assert(db->resv==expected_import->resv && file_count(expected_import->file)>=2);
+    }
+    if (!PMRUnrefPMR(db->priv) && expected_import) {
+        /* The final PMR reference owns the import attachment. Its put
+         * must not invalidate the shared reservation during this callback. */
+        dma_buf_put(expected_import);
+        assert(file_count(expected_import->file)>0);
+        assert(db->resv->id==expected_import->resv->id);
+        final_detaches++;
+    }
     releases++;
 }
 struct _PVRSRV_DEVICE_NODE_ { int dummy; };
@@ -359,6 +379,111 @@ static void test_exports(void)
     assert(p.refs==1 && !p.db && !allocations);
     puts("PASS: tracked and reused exports, OOM, fd errors, refcount, fallback and immediate close");
 }
+static void test_reexport(void)
+{
+    struct dma_buf_ops other_ops={1};
+    struct dma_resv r[5]={{.id=11}};
+    struct file f[5]={0};
+    struct dma_buf d[5]={0}, *got=NULL;
+    for (int i=0;i<5;i++) make_db(&d[i],&f[i],&r[i]);
+    d[0].ops=&other_ops; d[0].size=8192;
+    d[4].ops=&other_ops; d[4].resv=&r[0]; /* separate file, same reservation */
+    PMR p={.db=&d[0],.refs=1}, q={.db=&d[4],.refs=1};
+    PMR *in[]={&p,&q};
+    u32 access[]={0,1};
+    struct dma_buf_export_info ei={.ops=&sPVRDmaBufOps,.priv=&p,.flags=O_RDWR,.size=4096};
+    int before=exports;
+    expected_import=&d[0];
+    assert(!run(in,access,1) && out->count==1 && copies[0]==&d[0]);
+    submit_done(out);
+
+    /* Do not invent a fresh reservation if the original cannot be pinned. */
+    atomic_store(&f[0].f_ref,0);
+    assert(vendor_export(&ei,NULL,NULL)==-ENODEV && !file_count(&f[0]));
+    atomic_store(&f[0].f_ref,1);
+    d[0].resv=NULL;
+    assert(vendor_export(&ei,NULL,NULL)==-ENODEV);
+    d[0].resv=&r[0];
+    ei.resv=&r[1];
+    assert(vendor_export(&ei,NULL,NULL)==-EINVAL);
+    ei.resv=NULL;
+    alloc_fail=0;
+    assert(vendor_export(&ei,NULL,NULL)==-ENOMEM && exports==before);
+    assert(p.db==&d[0] && p.refs==1 && file_count(&f[0])==1 && !allocations);
+    export_err=1;
+    assert(vendor_export(&ei,NULL,NULL)==-EIO);
+    export_err=0;
+    assert(p.db==&d[0] && p.refs==1 && file_count(&f[0])==1 && !allocations);
+    install_error=-EMFILE;
+    assert(vendor_export(&ei,&d[1],NULL)==-EMFILE);
+    assert(p.db==&d[0] && p.refs==1 && file_count(&f[0])==1 && !allocations);
+    install_error=0;
+    make_db(&d[1],&f[1],&r[1]);
+
+    /* One reference for the PMR attachment, one for the user's import fd. */
+    assert(file_ref_get(&f[0].f_ref));
+    assert(vendor_export(&ei,&d[1],&got)==10 && got==&d[1]);
+    assert(got->ops==&sPVRDmaBufOps && got->priv==&p && got->size==4096);
+    assert(got->resv==&r[0] && !ei.resv && d[0].size==8192 && d[0].ops==&other_ops);
+    assert(p.db==&d[0] && p.refs==2 && file_count(&f[0])==3);
+    dma_buf_put(&d[0]); /* user closes input first */
+    before=exports;
+    assert(vendor_export(&ei,NULL,&got)==10 && got==&d[1] && exports==before);
+    assert(file_count(&f[1])==2 && file_count(&f[0])==2 && p.refs==2);
+    install_error=-EMFILE;
+    assert(vendor_export(&ei,NULL,NULL)==-EMFILE);
+    install_error=0;
+    assert(file_count(&f[1])==2 && file_count(&f[0])==2 && p.refs==2);
+    close_db(got);
+    assert(!run(in,access,2) && out->count==1 && flags_seen[0]==1);
+    assert(copies[0]==&d[1] && copies[0]->resv==&r[0] && file_count(&f[4])==1);
+    submit_done(out);
+
+    /* Delayed fput. The alias is dead but its release callback has not run.
+     * A submission must hold its own reference to the original file. */
+    dma_buf_put(&d[1]);
+    assert(!file_count(&f[1]) && !run(in,access,1));
+    assert(out && out->count==1 && copies[0]==&d[0] && file_count(&f[0])==3);
+    PVRDmaBufOpsReleaseWrapper(&d[1]);
+    assert(file_count(&f[0])==2 && p.db==&d[0] && p.refs==1 && !allocations);
+    submit_done(out);
+    assert(!run(in,access,1) && out && out->count==1 && copies[0]==&d[0]);
+    submit_done(out);
+    assert(file_count(&f[0])==1);
+
+    /* An old closing alias and its replacement each pin the import. */
+    make_db(&d[1],&f[1],&r[1]);
+    assert(vendor_export(&ei,&d[1],&got)==10 && got==&d[1]);
+    dma_buf_put(got);
+    assert(vendor_export(&ei,&d[2],&got)==10 && got==&d[2]);
+    assert(p.db==&d[0] && p.refs==3 && file_count(&f[0])==3);
+    PVRDmaBufOpsReleaseWrapper(&d[1]);
+    assert(p.db==&d[0] && p.refs==2 && file_count(&f[0])==2);
+    assert(got->resv==p.db->resv && !run(in,access,1) && copies[0]==got);
+    close_db(got); /* submit now owns the last file ref */
+    assert(file_count(&f[2])==1 && file_count(&f[0])==2);
+    submit_done(out);
+    assert(!file_count(&f[2]));
+    PVRDmaBufOpsReleaseWrapper(&d[2]);
+    assert(file_count(&f[0])==1 && p.refs==1 && !allocations);
+
+    struct dma_buf *once=malloc(sizeof(*once)); assert(once);
+    make_db(once,&f[1],&r[1]);
+    close_on_install=1;
+    assert(vendor_export(&ei,once,NULL)==10);
+    close_on_install=0;
+    assert(p.db==&d[0] && p.refs==1 && file_count(&f[0])==1 && !allocations);
+
+    ei.resv=&r[0]; /* matching explicit reservation is permitted */
+    assert(vendor_export(&ei,&d[3],&got)==10 && got==&d[3]);
+    assert(PMRUnrefPMR(&p)==1 && file_count(&f[0])==2);
+    close_db(got); /* final PMR teardown drops its attachment inside release */
+    assert(final_detaches==1 && p.refs==0 && !file_count(&f[0]));
+    assert(!allocations && !locks_held);
+    expected_import=NULL;
+    dma_buf_put(&d[4]);
+    puts("PASS: import re-export reservation, reference lifetime, fd errors, closing aliases and final detach");
+}
 static unsigned next_u(unsigned *seed)
 {
     *seed=*seed*1664525U+1013904223U;
@@ -477,7 +602,7 @@ static void test_parallel(void)
 }
 int main(void)
 {
-    test_flags(); test_random(); test_parallel(); test_exports();
+    test_flags(); test_random(); test_parallel(); test_exports(); test_reexport();
     puts("PASS: userspace-only V2 guard checks. No GPU or kernel module exercised.");
     return 0;
 }

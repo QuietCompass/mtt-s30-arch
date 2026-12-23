@@ -2892,24 +2892,27 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  }
  
  IMG_BOOL
-@@ -4221,11 +4230,351 @@
+@@ -4221,11 +4230,364 @@
  	return 0;
  }
  
 +/*
 + * Track live exported dma_buf instances created with sPVRDmaBufOps so that:
-+ * 1. PMR->psDmaBuf is registered before dma_buf_fd() exposes the fd.
++ * 1. Native PMR->psDmaBuf is registered before dma_buf_fd() exposes the fd.
 + * 2. PVRDmaBufOpsReleaseWrapper() clears/updates PMR->psDmaBuf before
 + *    Linux frees struct dma_buf (fixing the upstream UAF in
 + *    PhysmemExportDmaBuf + PVRDmaBufOpsRelease).
 + * 3. mtgpu_s30_buffer_sync_create_syncobj() takes real file references on
 + *    live dma_bufs and merges all aliases of the same reservation object.
++ * 4. A re-export of an imported PMR keeps the original pointer and pins
++ *    its dma_buf for the entire lifetime of the shared reservation.
 + */
 +struct mtgpu_s30_exp_dmabuf {
 +	struct hlist_node pmr_node;
 +	struct hlist_node db_node;
 +	PMR *pmr;
 +	struct dma_buf *dmabuf;
++	struct dma_buf *imported;
 +	struct dma_resv *requested_resv;
 +	int export_flags;
 +};
@@ -2982,6 +2985,11 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +			psDmaBuf = cur->dmabuf;
 +			break;
 +		}
++		/* The alias may be closing while the original is still live. */
++		if (cur->imported && mtgpu_s30_dmabuf_get_alive(cur->imported)) {
++			psDmaBuf = cur->imported;
++			break;
++		}
 +	}
 +	if (!tracked) {
 +		struct dma_buf *imported = PhysmemGetDmaBuf(psPMR);
@@ -3001,6 +3009,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +	struct mtgpu_s30_exp_dmabuf *entry = NULL, *cur;
 +	PMR *psPMR = NULL;
 +	struct dma_buf *fallback = NULL;
++	struct dma_buf *imported = NULL;
 +
 +	if (psDmaBuf) {
 +		spin_lock(&g_s30_dmabuf_lock);
@@ -3008,6 +3017,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +			if (cur->dmabuf == psDmaBuf) {
 +				entry = cur;
 +				psPMR = cur->pmr;
++				imported = cur->imported;
 +				hash_del(&cur->db_node);
 +				hash_del(&cur->pmr_node);
 +				break;
@@ -3029,6 +3039,9 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +
 +	kfree(entry);
 +	PVRDmaBufOpsRelease(psDmaBuf);
++	/* Final PMR teardown may detach and drop its own import reference. */
++	if (imported)
++		dma_buf_put(imported);
 +}
 +
 +/* Replaces the unlocked post-fd_install PMRSetDmaBuf() call in PhysmemExportDmaBuf(). */
@@ -3245,7 +3258,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  #if defined(OS_STRUCT_DMA_BUF_OPS_HAS_MAP_ATOMIC)
  	.map_atomic    = PVRDmaBufOpsKMap,
  #endif
-@@ -4452,6 +4801,75 @@
+@@ -4452,6 +4814,75 @@
  	dma_buf_put(psDmBuf);
  }
  
@@ -3321,13 +3334,14 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  int OSDmaBufExportInfoCreate(struct dma_buf_export_info **ppsDmaBufExportInfo)
  {
  	*ppsDmaBufExportInfo = OSAllocZMem(sizeof(struct dma_buf_export_info));
-@@ -4482,12 +4900,78 @@
+@@ -4482,12 +4913,114 @@
  
  struct dma_buf *OSDmaBufExport(const struct dma_buf_export_info *psExpInfo)
  {
 -	return dma_buf_export(psExpInfo);
 +	struct mtgpu_s30_exp_dmabuf *entry, *cur;
-+	struct dma_buf *db = NULL;
++	struct dma_buf_export_info shared_info;
++	struct dma_buf *db = NULL, *imported = NULL;
 +	PMR *pmr;
 +
 +	if (psExpInfo->ops != &sPVRDmaBufOps || !psExpInfo->priv)
@@ -3353,6 +3367,20 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +			break;
 +		}
 +	}
++	if (!db) {
++		/*
++		 * Self-import of a PVR fd reuses the existing PMR. Only a
++		 * different exporter supplies an independent backing dma_buf.
++		 * Pin it before unlocking, never hand its fd to the caller.
++		 */
++		imported = PMRGetDmaBuf(pmr);
++		if (IS_ERR_OR_NULL(imported) || imported->ops == &sPVRDmaBufOps)
++			imported = NULL;
++		else if (!mtgpu_s30_dmabuf_get_alive(imported)) {
++			spin_unlock(&g_s30_dmabuf_lock);
++			return ERR_PTR(-ENODEV);
++		}
++	}
 +	spin_unlock(&g_s30_dmabuf_lock);
 +	if (db) {
 +		PMRUnrefPMR(pmr);
@@ -3360,25 +3388,46 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
 +		return db;
 +	}
 +
++	if (imported) {
++		/* Preserve the PVR view, including its own ops, size and flags. */
++		if (psExpInfo->resv && psExpInfo->resv != imported->resv) {
++			db = ERR_PTR(-EINVAL);
++			goto put_import;
++		}
++		shared_info = *psExpInfo;
++		shared_info.resv = imported->resv;
++	}
++
 +	/* Fail before publication if the release hook cannot track the export. */
 +	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-+	if (!entry)
-+		return ERR_PTR(-ENOMEM);
-+	db = dma_buf_export(psExpInfo);
++	if (!entry) {
++		db = ERR_PTR(-ENOMEM);
++		goto put_import;
++	}
++	db = dma_buf_export(imported ? &shared_info : psExpInfo);
 +	if (IS_ERR_OR_NULL(db)) {
 +		kfree(entry);
-+		return db;
++		goto put_import;
 +	}
 +
 +	entry->pmr = pmr;
 +	entry->dmabuf = db;
++	entry->imported = imported;
 +	entry->requested_resv = psExpInfo->resv;
 +	entry->export_flags = psExpInfo->flags;
 +	spin_lock(&g_s30_dmabuf_lock);
 +	hash_add(g_s30_exp_by_pmr, &entry->pmr_node, (uintptr_t)pmr);
 +	hash_add(g_s30_exp_by_dmabuf, &entry->db_node, (uintptr_t)db);
-+	PMRSetDmaBuf(pmr, db);
++	if (!imported)
++		PMRSetDmaBuf(pmr, db);
 +	spin_unlock(&g_s30_dmabuf_lock);
++	if (imported)
++		pr_info_once("mtgpu-s30: re-exported imported PMR with shared dma_resv\n");
++	return db;
++
++put_import:
++	if (imported)
++		dma_buf_put(imported);
 +	return db;
  }
  
@@ -3402,7 +3451,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  }
  
  struct dma_buf *OSDmaBufGet(int iFd)
-@@ -4523,7 +5007,7 @@
+@@ -4523,7 +5056,7 @@
  
  struct workqueue_struct *OSAllocWorkqueue(const IMG_CHAR *pszFormat, unsigned int flags, int max_active)
  {
@@ -3411,7 +3460,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  }
  
  void OSFlushWorkqueue(struct workqueue_struct *psWorkQueue)
-@@ -4691,8 +5175,12 @@
+@@ -4691,8 +5224,12 @@
  	dma_ops->signaled = mt_ops->signaled;
  	dma_ops->wait = mt_ops->wait;
  	dma_ops->release = mt_ops->release;
@@ -3424,7 +3473,7 @@ diff -Nurp a/src/pvr/osfunc.c b/src/pvr/osfunc.c
  
  	*ops = dma_ops;
  
-@@ -4805,7 +5293,11 @@
+@@ -4805,7 +5342,11 @@
  {
  	return dma_fence_array_create(num_fences, fences,
  				      dma_fence_context_alloc(1),
