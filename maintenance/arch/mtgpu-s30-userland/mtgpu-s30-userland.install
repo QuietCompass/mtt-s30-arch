@@ -16,6 +16,10 @@ post_install() {
 ::  - Device access rules are placed in /usr/lib/udev/rules.d/70-mtgpu.rules
 ::  - Hardware monitoring for KDE System Monitor is installed to:
 ::      /usr/lib/mtgpu/plugins/ksystemstats/ksystemstats_plugin_gpu.so
+::  - Browser flags template installed to /etc/chrome-flags.conf and
+::    /etc/chromium-flags.conf (for Arch google-chrome-stable / Edge wrappers,
+::    copy or merge into ~/.config/chrome-flags.conf or
+::    ~/.config/microsoft-edge-stable-flags.conf for VA-API VPP hardware video)
 ::  - Diagnostic & fallback control utility:
 ::      mtgpu-ctl status   (or mtgpu-ctl doctor)
 ::  - To verify GPU status and temperature, run:
