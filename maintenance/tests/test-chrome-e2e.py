@@ -190,6 +190,7 @@ def main():
             f"--user-data-dir={root / 'profile'}",
             f"--remote-debugging-port={cdp_port}",
             "--ozone-platform=wayland",
+            "--disable-extensions",
             *extra_flags,
             "--no-first-run", "--no-default-browser-check",
             "--enable-logging=stderr",
