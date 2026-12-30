@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Only harden the FFmpeg VA-API command launched by the pinned Fluster CLI."""
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+
+args = sys.argv[1:]
+if '-i' in args:
+    if args[args.index('-hwaccel') + 1] != 'vaapi':
+        raise SystemExit('Unexpected decoder')
+    # A software fallback cannot enter hwdownload without a hardware frames context.
+    args[args.index('-i'):args.index('-i')] = [
+        '-hwaccel_device', '/dev/dri/renderD128', '-hwaccel_output_format', 'vaapi',
+    ]
+    idx = args.index('-filter') + 1
+    transfer = {'format=pix_fmts=yuv420p': 'nv12', 'format=pix_fmts=yuv420p10le': 'p010le'}[args[idx]]
+    args[idx] = 'hwdownload,format=' + transfer + ',' + args[idx]
+    args = ['-xerror', '-loglevel', 'verbose', *args]
+    with (Path(os.environ['VA_CASE_DIR']) / 'command.json').open('x') as f:
+        json.dump(['/usr/bin/ffmpeg', *args], f, indent=2)
+    print('Using:', shlex.join(['/usr/bin/ffmpeg', *args]), file=sys.stderr, flush=True)
+elif not any(flag in args for flag in ['-version', '-codecs', '-formats', '-hwaccels']):
+    raise SystemExit('Unexpected FFmpeg probe')
+os.execv('/usr/bin/ffmpeg', ['/usr/bin/ffmpeg', *args])
