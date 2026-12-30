@@ -15,11 +15,11 @@
  * Clean VA-API dispatcher wrapper replacing upstream mtgpu_drv_video.so.
  *
  * Selects mtgpu_drv_video_1.so or mtgpu_drv_video_2.so based on
- * /sys/module/mtgpu/parameters/mtgpu_drm_major, and intercepts
- * vaCreateSurfaces2 to remap VA_FOURCC_BGRX / VA_FOURCC_RGBX (and
- * DRM_FORMAT_XRGB8888 / DRM_FORMAT_XBGR8888) to their alpha-bearing
- * counterparts so mtgpu_drv_video_2.so VPP colorspace conversion outputs
- * accurate YUV planes instead of shifted color channels.
+ * /sys/module/mtgpu/parameters/mtgpu_drm_major, and intercepts both
+ * vaCreateSurfaces2 and vaCreateImage to remap VA_FOURCC_BGRX / RGBX / XRGB /
+ * XBGR (and corresponding DRM formats) to their alpha-bearing counterparts so
+ * mtgpu_drv_video_2.so VPP and CPU upload paths avoid unsupported M3dFormat 47
+ * and output accurate YUV/RGB color channels.
  */
 
 typedef VAStatus (*va_create_surfaces2_fn)(
@@ -32,8 +32,16 @@ typedef VAStatus (*va_create_surfaces2_fn)(
     VASurfaceAttrib *attrib_list,
     unsigned int num_attribs);
 
+typedef VAStatus (*va_create_image_fn)(
+    VADriverContextP ctx,
+    VAImageFormat *format,
+    int width,
+    int height,
+    VAImage *image);
+
 static pthread_mutex_t g_va_lock = PTHREAD_MUTEX_INITIALIZER;
 static va_create_surfaces2_fn g_orig_create_surfaces2 = NULL;
+static va_create_image_fn g_orig_create_image = NULL;
 
 static int fix_xrgb_enabled(void)
 {
@@ -48,6 +56,10 @@ static uint32_t remap_va_fourcc(uint32_t fourcc)
         return VA_FOURCC_BGRA;
     case VA_FOURCC_RGBX:
         return VA_FOURCC_RGBA;
+    case VA_FOURCC_XRGB:
+        return VA_FOURCC_ARGB;
+    case VA_FOURCC_XBGR:
+        return VA_FOURCC_ABGR;
     default:
         return fourcc;
     }
@@ -60,9 +72,53 @@ static uint32_t remap_drm_fourcc(uint32_t fourcc)
         return DRM_FORMAT_ARGB8888;
     case DRM_FORMAT_XBGR8888:
         return DRM_FORMAT_ABGR8888;
+    case DRM_FORMAT_RGBX8888:
+        return DRM_FORMAT_RGBA8888;
+    case DRM_FORMAT_BGRX8888:
+        return DRM_FORMAT_BGRA8888;
     default:
         return fourcc;
     }
+}
+
+static VAStatus wrap_vaCreateImage(
+    VADriverContextP ctx,
+    VAImageFormat *format,
+    int width,
+    int height,
+    VAImage *image)
+{
+    va_create_image_fn orig_fn;
+    VAImageFormat remapped;
+    uint32_t mapped_fourcc;
+    VAStatus st;
+
+    pthread_mutex_lock(&g_va_lock);
+    orig_fn = g_orig_create_image;
+    pthread_mutex_unlock(&g_va_lock);
+
+    if (!orig_fn)
+        return VA_STATUS_ERROR_UNKNOWN;
+
+    if (!fix_xrgb_enabled() || !format)
+        return orig_fn(ctx, format, width, height, image);
+
+    mapped_fourcc = remap_va_fourcc(format->fourcc);
+    if (mapped_fourcc == format->fourcc)
+        return orig_fn(ctx, format, width, height, image);
+
+    remapped = *format;
+    remapped.fourcc = mapped_fourcc;
+    if (remapped.bits_per_pixel == 32) {
+        remapped.depth = 32;
+        if (remapped.alpha_mask == 0)
+            remapped.alpha_mask = ~(remapped.red_mask | remapped.green_mask | remapped.blue_mask);
+    }
+
+    st = orig_fn(ctx, &remapped, width, height, image);
+    if (st == VA_STATUS_SUCCESS && image)
+        image->format = *format;
+    return st;
 }
 
 static VAStatus wrap_vaCreateSurfaces2(
@@ -232,13 +288,21 @@ static VAStatus load_and_init(VADriverContextP ctx, const char *sym_name)
     st = real_init(ctx);
     dlclose(handle);
 
-    if (st == VA_STATUS_SUCCESS && ctx && ctx->vtable && ctx->vtable->vaCreateSurfaces2) {
+    if (st == VA_STATUS_SUCCESS && ctx && ctx->vtable) {
         pthread_mutex_lock(&g_va_lock);
-        if (ctx->vtable->vaCreateSurfaces2 != wrap_vaCreateSurfaces2) {
+        if (ctx->vtable->vaCreateSurfaces2 &&
+            ctx->vtable->vaCreateSurfaces2 != wrap_vaCreateSurfaces2) {
             if (!g_orig_create_surfaces2)
                 g_orig_create_surfaces2 = ctx->vtable->vaCreateSurfaces2;
             if (ctx->vtable->vaCreateSurfaces2 == g_orig_create_surfaces2)
                 ctx->vtable->vaCreateSurfaces2 = wrap_vaCreateSurfaces2;
+        }
+        if (ctx->vtable->vaCreateImage &&
+            ctx->vtable->vaCreateImage != wrap_vaCreateImage) {
+            if (!g_orig_create_image)
+                g_orig_create_image = ctx->vtable->vaCreateImage;
+            if (ctx->vtable->vaCreateImage == g_orig_create_image)
+                ctx->vtable->vaCreateImage = wrap_vaCreateImage;
         }
         pthread_mutex_unlock(&g_va_lock);
     }

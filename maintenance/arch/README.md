@@ -32,7 +32,8 @@ mtt-s30-arch/
         ├── libglapi.so.0             # 协议桥配对 GLAPI
         ├── mtgpu-guards.tar.gz       # GLVND EGL & Vulkan ICD 运行时哨兵源码包
         ├── ksystemstats-plugin.tar.gz# KDE System Monitor GPU 监视器插件源码包
-        ├── 00_mtgpu.json / 50_mtt_mesa.json / musaicdconf.json
+        ├── 00_mtgpu.json / 40_mtt_mesa.json / musaicdconf.json
+        ├── musa.ini                  # 禁用闭源用户态异步释放竞态的 MUSA AppHint 配置
         ├── mtgpu-env-probe / 20-mtt-s30-*-generator # 动态环境与 systemd 单元生成器
         ├── mtgpu-fallback-notify*    # 桌面安全回退提醒服务
         ├── mtgpu-ctl                 # 诊断与回退管理命令行工具

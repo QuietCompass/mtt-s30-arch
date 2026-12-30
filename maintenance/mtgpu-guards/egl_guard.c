@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glvnd/libeglabi.h>
+#include <limits.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <pthread.h>
@@ -17,8 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include "mtgpu_guard_common.h"
+#include "kwin_idle_fence.h"
 
 #ifndef GUARD_TARGET_PATH
 #define GUARD_TARGET_PATH "/usr/lib/libEGL_mtgpu.so.0"
@@ -51,8 +54,10 @@
  *   3. Direct GL_DRAW_FRAMEBUFFER_BINDING / attachment query fallback so
  *      callers linked directly to libGLESv2 (e.g. libepoxy / KWin) also hit
  *      the async DMA-BUF path.
- *   4. Guaranteed-valid signaled sync_file fallback (glFinish + singleton
- *      16x16 GBM dma_buf) when no DMA-BUF target was drawn.
+ *   4. If no target fence can be exported, complete the context with
+ *      glFinish. KWin can export an already-signalled file from an idle
+ *      page without creating and tearing down a second GBM device.
+ *      Keep the old GBM fallback when udmabuf is unavailable.
  */
 
 struct s30_dmabuf_ref {
@@ -168,11 +173,13 @@ static int debug_enabled(void)
 static _Atomic unsigned long g_cnt_img = 0;
 static _Atomic unsigned long g_cnt_sync_dmabuf = 0;
 static _Atomic unsigned long g_cnt_sync_query = 0;
+static _Atomic unsigned long g_cnt_kwin_idle = 0;
 static _Atomic unsigned long g_cnt_sync_fallback = 0;
 static _Atomic unsigned long g_cnt_sync_in = 0;
 static _Atomic unsigned long g_cnt_dup = 0;
 static _Atomic unsigned long g_cnt_flush = 0;
 static _Atomic unsigned long g_cnt_wait = 0;
+static _Atomic unsigned long g_cnt_destroy_wait = 0;
 
 static void log_stat(const char *tag, _Atomic unsigned long *c)
 {
@@ -227,19 +234,44 @@ static int get_dummy_dmabuf_fd_locked(void)
     return g_dummy_dmabuf_fd;
 }
 
-static int export_sync_file_from_dmabuf(int dmabuf_fd)
+static int export_sync_file_from_dmabuf_flags(int dmabuf_fd, uint32_t flags)
 {
     struct dma_buf_export_sync_file esf;
     if (dmabuf_fd < 0)
         return -1;
     memset(&esf, 0, sizeof(esf));
-    esf.flags = DMA_BUF_SYNC_READ;
+    esf.flags = flags;
     esf.fd = -1;
     if (ioctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &esf) == 0 && esf.fd >= 0) {
         fcntl(esf.fd, F_SETFD, FD_CLOEXEC);
         return esf.fd;
     }
     return -1;
+}
+
+static int export_sync_file_from_dmabuf(int dmabuf_fd)
+{
+    return export_sync_file_from_dmabuf_flags(dmabuf_fd, DMA_BUF_SYNC_READ);
+}
+
+static void wait_dmabuf_idle_before_destroy(int dmabuf_fd)
+{
+    int saved_errno = errno;
+    int sfd = export_sync_file_from_dmabuf_flags(dmabuf_fd, DMA_BUF_SYNC_RW);
+    if (sfd < 0) {
+        errno = saved_errno;
+        return;
+    }
+    struct pollfd pfd = { .fd = sfd, .events = POLLIN };
+    if (poll(&pfd, 1, 0) == 0) {
+        int r;
+        do {
+            r = poll(&pfd, 1, 200);
+        } while (r < 0 && errno == EINTR);
+        log_stat("destroy_wait", &g_cnt_destroy_wait);
+    }
+    close(sfd);
+    errno = saved_errno;
 }
 
 /* ---- Real function pointer types ---- */
@@ -475,6 +507,21 @@ static struct s30_dmabuf_ref *slot_find(struct s30_obj_slot *arr, int cap, GLuin
     return NULL;
 }
 
+static struct s30_dmabuf_ref *slot_take(struct s30_obj_slot *arr, int cap, GLuint id)
+{
+    if (!id)
+        return NULL;
+    for (int i = 0; i < cap; i++) {
+        if (arr[i].id == id) {
+            struct s30_dmabuf_ref *r = arr[i].ref;
+            arr[i].id = 0;
+            arr[i].ref = NULL;
+            return r;
+        }
+    }
+    return NULL;
+}
+
 static void record_dmabuf_image(EGLImage img, int fd)
 {
     if (!img || fd < 0)
@@ -507,20 +554,22 @@ static void record_dmabuf_image(EGLImage img, int fd)
     log_stat("dmabuf_img", &g_cnt_img);
 }
 
-static void remove_dmabuf_image(EGLImage img)
+static struct s30_dmabuf_ref *take_dmabuf_image(EGLImage img)
 {
+    struct s30_dmabuf_ref *ref = NULL;
     if (!img)
-        return;
+        return NULL;
     pthread_mutex_lock(&g_state_lock);
     for (int i = 0; i < MAX_DMABUF_IMAGES; i++) {
         if (g_images[i].image == img) {
-            dmabuf_ref_put(g_images[i].ref);
+            ref = g_images[i].ref;
             g_images[i].image = EGL_NO_IMAGE;
             g_images[i].ref = NULL;
             break;
         }
     }
     pthread_mutex_unlock(&g_state_lock);
+    return ref;
 }
 
 static struct s30_dmabuf_ref *lookup_dmabuf_image_locked(EGLImage img)
@@ -662,9 +711,14 @@ static EGLSync create_native_fence_sync_common(int in_fd)
                 tls_in_hook = 0;
             }
             pthread_mutex_lock(&g_state_lock);
-            int dummy_fd = get_dummy_dmabuf_fd_locked();
+            if (ctx != EGL_NO_CONTEXT && fn_finish) {
+                int saved_errno = errno;
+                sync_fd = kwin_completed_fence_locked();
+                errno = saved_errno;
+            }
+            int dummy_fd = sync_fd >= 0 ? -1 : get_dummy_dmabuf_fd_locked();
             struct s30_dmabuf_ref *any_ref = NULL;
-            if (dummy_fd < 0) {
+            if (sync_fd < 0 && dummy_fd < 0) {
                 for (int i = 0; i < MAX_DMABUF_IMAGES; i++) {
                     if (g_images[i].ref && g_images[i].ref->fd >= 0) {
                         any_ref = dmabuf_ref_get(g_images[i].ref);
@@ -673,7 +727,9 @@ static EGLSync create_native_fence_sync_common(int in_fd)
                 }
             }
             pthread_mutex_unlock(&g_state_lock);
-            if (dummy_fd >= 0) {
+            if (sync_fd >= 0) {
+                log_stat("kwin_idle", &g_cnt_kwin_idle);
+            } else if (dummy_fd >= 0) {
                 sync_fd = export_sync_file_from_dmabuf(dummy_fd);
             } else if (any_ref) {
                 sync_fd = export_sync_file_from_dmabuf(any_ref->fd);
@@ -706,27 +762,57 @@ static EGLSync create_native_fence_sync_common(int in_fd)
     return (EGLSync)slot;
 }
 
+typedef void (*s30_set_error_fn)(EGLint);
+static _Atomic(s30_set_error_fn) s30_set_error;
+
+static EGLint sync_error(EGLint code)
+{
+    s30_set_error_fn set = atomic_load(&s30_set_error);
+    if (set)
+        set(code);
+    return EGL_FALSE;
+}
+
+/* POLLIN also wakes on a completed fence carrying an error. In particular,
+ * never report a failed GPU job or an invalid fd as successful completion. */
 static EGLint poll_sync_fd(int fd, uint64_t timeout_ns)
 {
-    int timeout_ms;
-    if (timeout_ns == EGL_FOREVER_KHR) {
-        timeout_ms = -1;
-    } else if (timeout_ns == 0) {
-        timeout_ms = 0;
-    } else {
-        uint64_t ms = (timeout_ns + 999999ULL) / 1000000ULL;
-        timeout_ms = (ms > 0x7fffffffULL) ? 0x7fffffff : (int)ms;
+    const int finite = timeout_ns != EGL_FOREVER_KHR;
+    struct timespec start = {0};
+    uint64_t left = timeout_ns;
+    if (fd < 0)
+        return EGL_FALSE;
+    if (finite && timeout_ns && clock_gettime(CLOCK_MONOTONIC, &start))
+        return EGL_FALSE;
+    for (;;) {
+        uint64_t ms = left / 1000000ULL + (left % 1000000ULL != 0);
+        int timeout = !finite ? -1 : ms > INT_MAX ? INT_MAX : (int)ms;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int r = poll(&pfd, 1, timeout);
+        if (r > 0) {
+            struct sync_file_info info = {0};
+            if (pfd.revents != POLLIN || ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 ||
+                info.status != 1)
+                return EGL_FALSE;
+            return EGL_CONDITION_SATISFIED_KHR;
+        }
+        if (r == 0 && ms <= INT_MAX)
+            return EGL_TIMEOUT_EXPIRED_KHR;
+        if (r < 0 && errno != EINTR)
+            return EGL_FALSE;
+        if (finite) {
+            struct timespec now;
+            if (!timeout_ns)
+                return EGL_TIMEOUT_EXPIRED_KHR;
+            if (clock_gettime(CLOCK_MONOTONIC, &now))
+                return EGL_FALSE;
+            uint64_t elapsed = (uint64_t)(now.tv_sec - start.tv_sec) * 1000000000ULL
+                             + now.tv_nsec - start.tv_nsec;
+            if (elapsed >= timeout_ns)
+                return EGL_TIMEOUT_EXPIRED_KHR;
+            left = timeout_ns - elapsed;
+        }
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    int r;
-    do {
-        r = poll(&pfd, 1, timeout_ms);
-    } while (r < 0 && errno == EINTR);
-    if (r > 0)
-        return EGL_CONDITION_SATISFIED_KHR;
-    if (r == 0)
-        return EGL_TIMEOUT_EXPIRED_KHR;
-    return EGL_FALSE;
 }
 
 /* ---- Hooked EGL entrypoints ---- */
@@ -807,14 +893,22 @@ static EGLImage EGLAPIENTRY h_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGL
 
 static EGLBoolean EGLAPIENTRY h_eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR img)
 {
-    remove_dmabuf_image((EGLImage)img);
-    return atomic_load(&r_eglDestroyImageKHR)(dpy, img);
+    struct s30_dmabuf_ref *ref = take_dmabuf_image((EGLImage)img);
+    if (ref && atomic_load_explicit(&ref->ref, memory_order_acquire) == 1)
+        wait_dmabuf_idle_before_destroy(ref->fd);
+    EGLBoolean ok = atomic_load(&r_eglDestroyImageKHR)(dpy, img);
+    dmabuf_ref_put(ref);
+    return ok;
 }
 
 static EGLBoolean EGLAPIENTRY h_eglDestroyImage(EGLDisplay dpy, EGLImage img)
 {
-    remove_dmabuf_image(img);
-    return atomic_load(&r_eglDestroyImage)(dpy, img);
+    struct s30_dmabuf_ref *ref = take_dmabuf_image(img);
+    if (ref && atomic_load_explicit(&ref->ref, memory_order_acquire) == 1)
+        wait_dmabuf_idle_before_destroy(ref->fd);
+    EGLBoolean ok = atomic_load(&r_eglDestroyImage)(dpy, img);
+    dmabuf_ref_put(ref);
+    return ok;
 }
 
 static EGLSyncKHR EGLAPIENTRY h_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint *attribs)
@@ -915,6 +1009,13 @@ static EGLint client_wait_our_sync(EGLSync sync, EGLint flags, uint64_t timeout,
     pthread_mutex_unlock(&g_state_lock);
     if (!*handled)
         return EGL_FALSE;
+    if (flags & ~EGL_SYNC_FLUSH_COMMANDS_BIT_KHR) {
+        if (fd >= 0)
+            close(fd);
+        return sync_error(EGL_BAD_PARAMETER);
+    }
+    if (fd < 0)
+        return sync_error(EGL_BAD_ALLOC);
     if (flags & EGL_SYNC_FLUSH_COMMANDS_BIT_KHR) {
         ensure_core_gl();
         PFN_glFlush fn_flush = atomic_load(&r_glFlush);
@@ -924,11 +1025,9 @@ static EGLint client_wait_our_sync(EGLSync sync, EGLint flags, uint64_t timeout,
             tls_in_hook = 0;
         }
     }
-    if (fd < 0)
-        return EGL_CONDITION_SATISFIED_KHR;
     EGLint res = poll_sync_fd(fd, timeout);
     close(fd);
-    return res;
+    return res == EGL_FALSE ? sync_error(EGL_BAD_ACCESS) : res;
 }
 
 static EGLint EGLAPIENTRY h_eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout)
@@ -949,89 +1048,96 @@ static EGLint EGLAPIENTRY h_eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLi
     return atomic_load(&r_eglClientWaitSync)(dpy, sync, flags, timeout);
 }
 
-static int server_wait_our_sync(EGLSync sync)
+/* Ownership and success are independent. A vendor must never be given a
+ * private sync handle, even if a duplicate cannot be made or the wait fails. */
+static EGLBoolean server_wait_our_sync(EGLSync sync, EGLint flags, int *handled)
 {
-    int fd = -1;
-    int ours = 0;
-    pthread_mutex_lock(&g_state_lock);
-    struct s30_native_sync *s = find_our_sync_locked(sync);
-    if (s) {
-        ours = 1;
-        fd = (s->sync_fd >= 0) ? fcntl(s->sync_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (flags) {
+        pthread_mutex_lock(&g_state_lock);
+        *handled = find_our_sync_locked(sync) != NULL;
+        pthread_mutex_unlock(&g_state_lock);
+        return *handled ? sync_error(EGL_BAD_PARAMETER) : EGL_FALSE;
     }
-    pthread_mutex_unlock(&g_state_lock);
-    if (!ours)
-        return 0;
+    EGLint result = client_wait_our_sync(sync, 0, 5000000000ULL, handled);
+    if (!*handled)
+        return EGL_FALSE;
     log_stat("wait_sync", &g_cnt_wait);
-    if (fd >= 0) {
-        poll_sync_fd(fd, 5000000000ULL);
-        close(fd);
-    }
-    return 1;
+    if (result == EGL_TIMEOUT_EXPIRED_KHR)
+        return sync_error(EGL_BAD_ACCESS);
+    return result == EGL_CONDITION_SATISFIED_KHR ? EGL_TRUE : EGL_FALSE;
 }
 
 static EGLint EGLAPIENTRY h_eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags)
 {
-    if (server_wait_our_sync((EGLSync)sync))
-        return EGL_TRUE;
+    int handled;
+    EGLBoolean ok = server_wait_our_sync((EGLSync)sync, flags, &handled);
+    if (handled)
+        return ok;
     return atomic_load(&r_eglWaitSyncKHR)(dpy, sync, flags);
 }
 
 static EGLBoolean EGLAPIENTRY h_eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags)
 {
-    if (server_wait_our_sync(sync))
-        return EGL_TRUE;
+    int handled;
+    EGLBoolean ok = server_wait_our_sync(sync, flags, &handled);
+    if (handled)
+        return ok;
     return atomic_load(&r_eglWaitSync)(dpy, sync, flags);
 }
 
-static int get_our_sync_attrib(EGLSync sync, EGLint attr, intptr_t *val)
+static EGLBoolean get_our_sync_attrib(EGLSync sync, EGLint attr, intptr_t *val, int *handled)
 {
     int fd = -1;
-    int ours = 0;
     pthread_mutex_lock(&g_state_lock);
     struct s30_native_sync *s = find_our_sync_locked(sync);
-    if (s) {
-        ours = 1;
-        fd = (s->sync_fd >= 0) ? fcntl(s->sync_fd, F_DUPFD_CLOEXEC, 0) : -1;
-    }
+    *handled = s != NULL;
+    if (s && val && attr == EGL_SYNC_STATUS_KHR && s->sync_fd >= 0)
+        fd = fcntl(s->sync_fd, F_DUPFD_CLOEXEC, 0);
     pthread_mutex_unlock(&g_state_lock);
-    if (!ours)
-        return 0;
+    if (!*handled)
+        return EGL_FALSE;
+    if (!val)
+        return sync_error(EGL_BAD_PARAMETER);
     if (attr == EGL_SYNC_TYPE_KHR) {
         *val = EGL_SYNC_NATIVE_FENCE_ANDROID;
     } else if (attr == EGL_SYNC_CONDITION_KHR) {
         *val = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR;
     } else if (attr == EGL_SYNC_STATUS_KHR) {
-        if (fd < 0) {
-            *val = EGL_SIGNALED_KHR;
-        } else {
-            struct pollfd pfd = { .fd = fd, .events = POLLIN };
-            *val = (poll(&pfd, 1, 0) > 0) ? EGL_SIGNALED_KHR : EGL_UNSIGNALED_KHR;
-        }
-    }
-    if (fd >= 0)
+        if (fd < 0)
+            return sync_error(EGL_BAD_ALLOC);
+        EGLint status = poll_sync_fd(fd, 0);
         close(fd);
-    return 1;
+        if (status == EGL_FALSE)
+            return sync_error(EGL_BAD_ACCESS);
+        *val = status == EGL_CONDITION_SATISFIED_KHR ? EGL_SIGNALED_KHR : EGL_UNSIGNALED_KHR;
+    } else {
+        return sync_error(EGL_BAD_ATTRIBUTE);
+    }
+    return EGL_TRUE;
 }
 
 static EGLBoolean EGLAPIENTRY h_eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint attr, EGLint *val)
 {
     intptr_t out = 0;
-    if (val && get_our_sync_attrib((EGLSync)sync, attr, &out)) {
+    int handled;
+    EGLBoolean ok = get_our_sync_attrib((EGLSync)sync, attr, val ? &out : NULL, &handled);
+    if (!handled)
+        return atomic_load(&r_eglGetSyncAttribKHR)(dpy, sync, attr, val);
+    if (ok)
         *val = (EGLint)out;
-        return EGL_TRUE;
-    }
-    return atomic_load(&r_eglGetSyncAttribKHR)(dpy, sync, attr, val);
+    return ok;
 }
 
 static EGLBoolean EGLAPIENTRY h_eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attr, EGLAttrib *val)
 {
     intptr_t out = 0;
-    if (val && get_our_sync_attrib(sync, attr, &out)) {
+    int handled;
+    EGLBoolean ok = get_our_sync_attrib(sync, attr, val ? &out : NULL, &handled);
+    if (!handled)
+        return atomic_load(&r_eglGetSyncAttrib)(dpy, sync, attr, val);
+    if (ok)
         *val = (EGLAttrib)out;
-        return EGL_TRUE;
-    }
-    return atomic_load(&r_eglGetSyncAttrib)(dpy, sync, attr, val);
+    return ok;
 }
 
 /* ---- Hooked GL tracking (lightweight metadata only; no per-draw flush) ---- */
@@ -1134,38 +1240,93 @@ static void GL_APIENTRY h_glFramebufferRenderbuffer(GLenum target, GLenum att, G
     pthread_mutex_unlock(&g_state_lock);
 }
 
+static void clear_last_drawn_ref_locked(struct s30_share_group *sg, struct s30_dmabuf_ref *r)
+{
+    if (!r)
+        return;
+    for (int i = 0; i < MAX_CTXS; i++) {
+        if (g_ctxs[i].ctx != EGL_NO_CONTEXT && g_ctxs[i].sg == sg &&
+            g_ctxs[i].last_drawn == r) {
+            dmabuf_ref_put(g_ctxs[i].last_drawn);
+            g_ctxs[i].last_drawn = NULL;
+        }
+    }
+}
+
 static void GL_APIENTRY h_glDeleteTextures(GLsizei n, const GLuint *ids)
 {
-    atomic_load(&r_glDeleteTextures)(n, ids);
-    if (!ids || n <= 0)
-        return;
-    EGLContext ctx = current_egl_ctx();
-    if (ctx == EGL_NO_CONTEXT)
-        return;
-    pthread_mutex_lock(&g_state_lock);
-    struct s30_ctx_state *cs = find_ctx_locked(ctx);
-    if (cs && cs->sg) {
-        for (GLsizei i = 0; i < n; i++)
-            if (ids[i]) slot_set(cs->sg->texs, MAX_TEX_SLOTS, NULL, ids[i], NULL);
+    struct s30_dmabuf_ref *pending[32];
+    int npend = 0;
+
+    if (ids && n > 0) {
+        EGLContext ctx = current_egl_ctx();
+        if (ctx != EGL_NO_CONTEXT) {
+            pthread_mutex_lock(&g_state_lock);
+            struct s30_ctx_state *cs = find_ctx_locked(ctx);
+            if (cs && cs->sg) {
+                for (GLsizei i = 0; i < n; i++) {
+                    if (!ids[i])
+                        continue;
+                    struct s30_dmabuf_ref *r = slot_take(cs->sg->texs, MAX_TEX_SLOTS, ids[i]);
+                    if (r) {
+                        clear_last_drawn_ref_locked(cs->sg, r);
+                        if (npend < 32)
+                            pending[npend++] = r;
+                        else
+                            dmabuf_ref_put(r);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_state_lock);
+        }
     }
-    pthread_mutex_unlock(&g_state_lock);
+    for (int i = 0; i < npend; i++) {
+        if (atomic_load_explicit(&pending[i]->ref, memory_order_acquire) == 1)
+            wait_dmabuf_idle_before_destroy(pending[i]->fd);
+    }
+
+    atomic_load(&r_glDeleteTextures)(n, ids);
+
+    for (int i = 0; i < npend; i++)
+        dmabuf_ref_put(pending[i]);
 }
 
 static void GL_APIENTRY h_glDeleteRenderbuffers(GLsizei n, const GLuint *ids)
 {
-    atomic_load(&r_glDeleteRenderbuffers)(n, ids);
-    if (!ids || n <= 0)
-        return;
-    EGLContext ctx = current_egl_ctx();
-    if (ctx == EGL_NO_CONTEXT)
-        return;
-    pthread_mutex_lock(&g_state_lock);
-    struct s30_ctx_state *cs = find_ctx_locked(ctx);
-    if (cs && cs->sg) {
-        for (GLsizei i = 0; i < n; i++)
-            if (ids[i]) slot_set(cs->sg->rbos, MAX_RBO_SLOTS, NULL, ids[i], NULL);
+    struct s30_dmabuf_ref *pending[32];
+    int npend = 0;
+
+    if (ids && n > 0) {
+        EGLContext ctx = current_egl_ctx();
+        if (ctx != EGL_NO_CONTEXT) {
+            pthread_mutex_lock(&g_state_lock);
+            struct s30_ctx_state *cs = find_ctx_locked(ctx);
+            if (cs && cs->sg) {
+                for (GLsizei i = 0; i < n; i++) {
+                    if (!ids[i])
+                        continue;
+                    struct s30_dmabuf_ref *r = slot_take(cs->sg->rbos, MAX_RBO_SLOTS, ids[i]);
+                    if (r) {
+                        clear_last_drawn_ref_locked(cs->sg, r);
+                        if (npend < 32)
+                            pending[npend++] = r;
+                        else
+                            dmabuf_ref_put(r);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_state_lock);
+        }
     }
-    pthread_mutex_unlock(&g_state_lock);
+    for (int i = 0; i < npend; i++) {
+        if (atomic_load_explicit(&pending[i]->ref, memory_order_acquire) == 1)
+            wait_dmabuf_idle_before_destroy(pending[i]->fd);
+    }
+
+    atomic_load(&r_glDeleteRenderbuffers)(n, ids);
+
+    for (int i = 0; i < npend; i++)
+        dmabuf_ref_put(pending[i]);
 }
 
 static void GL_APIENTRY h_glDeleteFramebuffers(GLsizei n, const GLuint *ids)
@@ -1182,7 +1343,14 @@ static void GL_APIENTRY h_glDeleteFramebuffers(GLsizei n, const GLuint *ids)
         for (GLsizei i = 0; i < n; i++) {
             if (ids[i]) {
                 if (cs->draw_fbo == ids[i]) cs->draw_fbo = 0;
-                slot_set(cs->fbos, MAX_FBO_SLOTS, NULL, ids[i], NULL);
+                struct s30_dmabuf_ref *r = slot_take(cs->fbos, MAX_FBO_SLOTS, ids[i]);
+                if (r) {
+                    if (cs->last_drawn == r) {
+                        dmabuf_ref_put(cs->last_drawn);
+                        cs->last_drawn = NULL;
+                    }
+                    dmabuf_ref_put(r);
+                }
             }
         }
     }
@@ -1289,6 +1457,66 @@ static void *guarded_get_proc_address(const char *procName)
     return real_get_proc(procName);
 }
 
+#ifdef S30_WAYLAND_BRIDGE
+static int wants_software(void)
+{
+    const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
+    return sw && (!strcasecmp(sw, "true") || !strcasecmp(sw, "yes") ||
+                  !strcasecmp(sw, "on") || !strcmp(sw, "1"));
+}
+
+/* Only prefer the private bridge on unambiguous single-S30 systems. Leave
+ * EGL device enumeration, X11, GBM and software selection to their vendors. */
+static int single_s30(void)
+{
+    DIR *dir = opendir("/sys/class/drm");
+    struct dirent *de;
+    int found = 0;
+    if (!dir)
+        return 0;
+    while ((de = readdir(dir))) {
+        if (strncmp(de->d_name, "renderD", 7) || !mtgpu_name_has_digits_only(de->d_name + 7))
+            continue;
+        char path[PATH_MAX];
+        unsigned vendor, device;
+        snprintf(path, sizeof(path), "/sys/class/drm/%s/device/uevent", de->d_name);
+        FILE *f = fopen(path, "re");
+        int valid = 0;
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (sscanf(line, "PCI_ID=%x:%x", &vendor, &device) == 2) {
+                    valid = vendor == 0x1ed5 && device == 0x0102;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        if (!valid || found || !mtgpu_drm_entry_is_mtgpu(de->d_name)) {
+            found = 0;
+            break;
+        }
+        found = 1;
+    }
+    closedir(dir);
+    return found;
+}
+
+typedef EGLDisplay (*platform_fn)(EGLenum, void *, const EGLAttrib *);
+static _Atomic(platform_fn) bridge_display;
+
+static EGLDisplay wayland_display(EGLenum platform, void *native, const EGLAttrib *attr)
+{
+    const char *p = getenv("EGL_PLATFORM");
+    if (platform == EGL_NONE && ((p && !strcmp(p, "wayland")) ||
+                                 (!p && getenv("WAYLAND_DISPLAY") && !native)))
+        platform = EGL_PLATFORM_WAYLAND_KHR;
+    if (platform != EGL_PLATFORM_WAYLAND_KHR)
+        return EGL_NO_DISPLAY;
+    return atomic_load(&bridge_display)(platform, native, attr);
+}
+#endif
+
 /**
  * GLVND vendor entrypoint guard: silently decline registration when mtgpu
  * is unavailable or fallback mode is active so libEGL falls back to Mesa.
@@ -1302,6 +1530,10 @@ EGLBoolean __egl_Main(uint32_t version, const __EGLapiExports *exports,
 
     if (!mtgpu_guard_is_active())
         return EGL_FALSE;
+#ifdef S30_WAYLAND_BRIDGE
+    if (wants_software() || !single_s30())
+        return EGL_FALSE;
+#endif
 
     pthread_mutex_lock(&g_egl_lock);
     if (!g_real_egl_main) {
@@ -1322,11 +1554,19 @@ EGLBoolean __egl_Main(uint32_t version, const __EGLapiExports *exports,
 
     ok = real_main(version, exports, vendor, imports);
     if (ok && imports && imports->getProcAddress) {
+        if (exports)
+            atomic_store(&s30_set_error, exports->setEGLError);
         pthread_mutex_lock(&g_egl_lock);
         if (!g_real_get_proc)
             g_real_get_proc = imports->getProcAddress;
         pthread_mutex_unlock(&g_egl_lock);
         imports->getProcAddress = guarded_get_proc_address;
+#ifdef S30_WAYLAND_BRIDGE
+        if (imports->getPlatformDisplay && imports->getPlatformDisplay != wayland_display) {
+            atomic_store(&bridge_display, imports->getPlatformDisplay);
+            imports->getPlatformDisplay = wayland_display;
+        }
+#endif
     }
     return ok;
 }
